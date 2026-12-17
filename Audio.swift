@@ -1,13 +1,24 @@
 import ScreenCaptureKit
-import Foundation
+import AVFoundation
 
-final class SystemAudio: NSObject, SCStreamOutput, SCStreamDelegate {
-    var stream: SCStream?
+enum AudioSource: String, CaseIterable {
+    case system = "System audio", microphone = "Microphone", both = "Both"
+}
+
+final class AudioCapture: NSObject, AVCaptureAudioDataOutputSampleBufferDelegate, SCStreamOutput, SCStreamDelegate {
+    private var stream: SCStream?
     var onAudio: (Data) -> Void = { _ in }
     var onError: (String) -> Void = { _ in }
-    private var pcm = Data()
+    private var samples = [Float]()
+    private var firstFrame: Int64 = 0
 
-    @MainActor func start() async throws {
+    @MainActor func start(_ source: AudioSource) async throws {
+        if source != .microphone { try await startSystem() }
+        try Task.checkCancellation()
+        if source != .system { try startMic() }
+    }
+
+    @MainActor private func startSystem() async throws {
         let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
         try Task.checkCancellation()
         guard let display = content.displays.first else { throw CocoaError(.featureUnsupported) }
@@ -25,7 +36,40 @@ final class SystemAudio: NSObject, SCStreamOutput, SCStreamDelegate {
         try await source.startCapture()
     }
 
+    private var mic: AVCaptureSession?
+    private static let micQueue = DispatchQueue(label: "FastCaptions.microphone")
+
+    private func startMic() throws {
+        guard AVCaptureDevice.authorizationStatus(for: .audio) == .authorized else { return onError("Allow microphone access for Imp") }
+        guard let device = AVCaptureDevice.default(for: .audio) else { return onError("No microphone") }
+        let session = AVCaptureSession(), output = AVCaptureAudioDataOutput()
+        let input = try AVCaptureDeviceInput(device: device)
+        guard session.canAddInput(input) else { return onError("Microphone unavailable") }
+        session.addInput(input)
+        output.audioSettings = [AVFormatIDKey: kAudioFormatLinearPCM, AVSampleRateKey: 16000,
+            AVNumberOfChannelsKey: 1, AVLinearPCMBitDepthKey: 32, AVLinearPCMIsFloatKey: true,
+            AVLinearPCMIsBigEndianKey: false, AVLinearPCMIsNonInterleaved: false]
+        output.setSampleBufferDelegate(self, queue: .main)
+        guard session.canAddOutput(output) else { return onError("Microphone unavailable") }
+        session.addOutput(output)
+        mic = session
+        NotificationCenter.default.addObserver(self, selector: #selector(micFailed), name: AVCaptureSession.runtimeErrorNotification, object: session)
+        Self.micQueue.async { session.startRunning() }
+    }
+
+    @objc private func micFailed(_ note: Notification) {
+        let message = (note.userInfo?[AVCaptureSessionErrorKey] as? Error)?.localizedDescription ?? "Microphone unavailable"
+        DispatchQueue.main.async { if self.mic != nil { self.onError(message) } }
+    }
+
+    func captureOutput(_ output: AVCaptureOutput, didOutput sample: CMSampleBuffer, from connection: AVCaptureConnection) {
+        guard let clock = mic?.synchronizationClock else { return }
+        receive(sample, clock: clock)
+    }
+
     func stop() {
+        if let session = mic { Self.micQueue.async { session.stopRunning() } }
+        mic = nil
         stream?.stopCapture(completionHandler: nil)
         stream = nil
     }
@@ -35,20 +79,39 @@ final class SystemAudio: NSObject, SCStreamOutput, SCStreamDelegate {
     }
 
     func stream(_ source: SCStream, didOutputSampleBuffer sample: CMSampleBuffer, of type: SCStreamOutputType) {
-        guard source === stream, sample.isValid, sample.numSamples > 0 else { return }
+        guard source === stream else { return }
+        receive(sample)
+    }
+
+    private func receive(_ sample: CMSampleBuffer, clock: CMClock = .hostTimeClock) {
+        guard sample.isValid, sample.numSamples > 0 else { return }
         guard let format = sample.formatDescription?.audioStreamBasicDescription,
               format.mSampleRate == 16000, format.mChannelsPerFrame == 1,
               format.mBitsPerChannel == 32, format.mFormatFlags & kAudioFormatFlagIsFloat != 0
-        else { return onError("Unexpected system audio format") }
+        else { return onError("Unexpected audio format") }
+        let mixing = mic != nil && stream != nil
         do {
             try sample.withAudioBufferList { buffers, _ in
-                let samples = UnsafeBufferPointer<Float>(buffers[0])
-                let chunk = samples.map { Int16(clamping: Int($0 * 32767)) }
-                chunk.withUnsafeBytes { pcm.append(contentsOf: $0) }
+                let input = UnsafeBufferPointer<Float>(buffers[0])
+                guard mixing else { samples.append(contentsOf: input); return }
+                let time = clock.convertTime(sample.presentationTimeStamp, to: CMClock.hostTimeClock)
+                guard time.isNumeric else { return }
+                let frame = time.convertScale(16000, method: .default).value
+                if firstFrame == 0 || frame > firstFrame + 16000 {
+                    firstFrame = frame
+                    samples.removeAll(keepingCapacity: true)
+                }
+                let offset = Int(frame - firstFrame)
+                let extra = offset + input.count - samples.count
+                if extra > 0 { samples.append(contentsOf: repeatElement(0, count: extra)) }
+                for i in input.indices where offset + i >= 0 { samples[offset + i] += input[i] }
             }
-            if pcm.count >= 3200 {
-                onAudio(pcm)
-                pcm.removeAll(keepingCapacity: true)
+            // Hold one 100 ms block for the other input. Either source can advance the clock.
+            while samples.count >= (mixing ? 3200 : 1600) {
+                let chunk = samples.prefix(1600).map { Int16(max(-1, min(1, $0)) * 32767) }
+                chunk.withUnsafeBytes { onAudio(Data($0)) }
+                samples.removeFirst(1600)
+                firstFrame += 1600
             }
         } catch { onError(error.localizedDescription) }
     }

@@ -9,30 +9,40 @@ struct Overlay: View {
 
     var body: some View {
         VStack(spacing: 9) {
-            HStack(spacing: 15) {
-                HStack(spacing: 7) {
-                    Circle().fill(scribe.live ? Color.mint : .orange).frame(width: 8, height: 8)
-                    Text(scribe.status).lineLimit(1).help(scribe.status)
+            GeometryReader { bar in
+                HStack(spacing: bar.size.width < 300 ? 7 : 15) {
+                    HStack(spacing: 7) {
+                        Circle().fill(scribe.live ? Color.mint : .orange).frame(width: 8, height: 8)
+                        Menu(scribe.source.rawValue) {
+                            ForEach(AudioSource.allCases, id: \.self) { source in
+                                Button { scribe.source = source } label: {
+                                    if source == scribe.source { Label(source.rawValue, systemImage: "checkmark") }
+                                    else { Text(source.rawValue) }
+                                }
+                            }
+                        }.menuStyle(.borderlessButton).fixedSize()
+                        if !scribe.live { Text(scribe.status).lineLimit(1).help(scribe.status) }
+                    }
+                    Spacer(minLength: 0)
+                    Button { size = max(16, size - 2) } label: { Image(systemName: "textformat.size.smaller") }
+                        .help("Smaller text")
+                    Button { size = min(48, size + 2) } label: { Image(systemName: "textformat.size.larger") }
+                        .help("Larger text")
+                    Divider().frame(height: 14)
+                    Button {
+                        let board = NSPasteboard.general
+                        board.clearContents()
+                        board.setString(scribe.captions.transcript, forType: .string)
+                        copied = true
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { copied = false }
+                    } label: { Image(systemName: copied ? "checkmark" : "doc.on.doc") }
+                    .help("Copy session transcript")
+                    .disabled(scribe.captions.fixed.isEmpty && scribe.captions.draft.isEmpty)
+                    Button { scribe.running ? scribe.stop() : scribe.start() } label: {
+                        Image(systemName: scribe.running ? "pause.fill" : "play.fill")
+                    }.help(scribe.running ? "Pause audio" : "Resume audio")
+                    Button { NSApp.terminate(nil) } label: { Image(systemName: "xmark") }.help("Stop subtitles")
                 }
-                Spacer()
-                Button { size = max(16, size - 2) } label: { Image(systemName: "textformat.size.smaller") }
-                    .help("Smaller text")
-                Button { size = min(48, size + 2) } label: { Image(systemName: "textformat.size.larger") }
-                    .help("Larger text")
-                Divider().frame(height: 14)
-                Button {
-                    let board = NSPasteboard.general
-                    board.clearContents()
-                    board.setString(scribe.captions.transcript, forType: .string)
-                    copied = true
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { copied = false }
-                } label: { Image(systemName: copied ? "checkmark" : "doc.on.doc") }
-                .help("Copy session transcript")
-                .disabled(scribe.captions.fixed.isEmpty && scribe.captions.draft.isEmpty)
-                Button { scribe.running ? scribe.stop() : scribe.start() } label: {
-                    Image(systemName: scribe.running ? "pause.fill" : "play.fill")
-                }.help(scribe.running ? "Pause audio" : "Resume audio")
-                Button { NSApp.terminate(nil) } label: { Image(systemName: "xmark") }.help("Stop subtitles")
             }
             .font(.system(size: 13, weight: .medium))
             .foregroundStyle(.white.opacity(0.78))

@@ -6,8 +6,11 @@ import Combine
     @Published var running = false
     @Published var live = false
     @Published var captions = Captions()
+    @Published var source: AudioSource = CommandLine.arguments.contains("--microphone") ? .microphone : .system {
+        didSet { if oldValue != source && running { stop(); start() } }
+    }
     private var socket: URLSessionWebSocketTask?
-    private var audio: SystemAudio?
+    private var audio: AudioCapture?
     private var session: Task<Void, Never>?
     private var pending = 0
 
@@ -17,11 +20,12 @@ import Combine
         status = "Connecting…"
         running = true
         session = Task {
-            let input = SystemAudio()
+            guard !Task.isCancelled else { return }
+            let input = AudioCapture()
             input.onError = { [weak self] message in self?.stop(message) }
             input.onAudio = { [weak self] data in self?.send(data) }
             audio = input
-            do { try await input.start() }
+            do { try await input.start(source) }
             catch { if !Task.isCancelled { stop(error.localizedDescription) }; return }
             guard !Task.isCancelled else { return input.stop() }
             var delay = 1
@@ -48,7 +52,6 @@ import Combine
                         switch event.message_type {
                         case "session_started":
                             live = true
-                            status = "System audio"
                             delay = 1
                         case "partial_transcript", "committed_transcript":
                             let final = event.message_type == "committed_transcript"
