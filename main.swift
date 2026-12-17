@@ -1,12 +1,40 @@
 import SwiftUI
 
+extension Speaker {
+    var color: Color { [.mint, .orange, .cyan, .pink, .yellow, .purple][(number - 1) % 6] }
+}
+
+struct SpeakerEditor: View {
+    let speaker: Speaker
+    let profiles: Profiles
+    @Environment(\.dismiss) private var dismiss
+    @FocusState private var focused: Bool
+    @State private var name = ""
+    @State private var quote = ""
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            if !quote.isEmpty { Text(quote).lineLimit(3).fixedSize(horizontal: false, vertical: true).foregroundStyle(.secondary) }
+            TextField("Name or initials", text: $name).focused($focused).onSubmit {
+                profiles.rename(speaker, name.trimmingCharacters(in: .whitespacesAndNewlines))
+                dismiss()
+            }
+            if let error = profiles.error ?? speaker.problem { Text(error).foregroundStyle(.orange) }
+            else if !speaker.identified { Text("Waiting for enough speech to remember this voice.").font(.caption) }
+        }.frame(width: 240).padding(12).onAppear {
+            name = speaker.alias
+            quote = speaker.quote
+            focused = true
+        }
+    }
+}
 struct Overlay: View {
     @ObservedObject var scribe: Scribe
     @AppStorage("subtitleSize") var size = 25.0
     @State private var copied = false
     let panel: NSPanel
     @State private var original: NSRect?
-
+    @State private var editing: Speaker?
     var body: some View {
         VStack(spacing: 9) {
             GeometryReader { bar in
@@ -22,6 +50,7 @@ struct Overlay: View {
                             }
                         }.menuStyle(.borderlessButton).fixedSize()
                         if !scribe.live { Text(scribe.status).lineLimit(1).help(scribe.status) }
+                        else if let error = scribe.profiles.error { Text(error).foregroundStyle(.orange).lineLimit(1).help(error) }
                     }
                     Spacer(minLength: 0)
                     Button { size = max(16, size - 2) } label: { Image(systemName: "textformat.size.smaller") }
@@ -37,7 +66,7 @@ struct Overlay: View {
                         DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { copied = false }
                     } label: { Image(systemName: copied ? "checkmark" : "doc.on.doc") }
                     .help("Copy session transcript")
-                    .disabled(scribe.captions.fixed.isEmpty && scribe.captions.draft.isEmpty)
+                    .disabled(scribe.captions.isEmpty)
                     Button { scribe.running ? scribe.stop() : scribe.start() } label: {
                         Image(systemName: scribe.running ? "pause.fill" : "play.fill")
                     }.help(scribe.running ? "Pause audio" : "Resume audio")
@@ -70,31 +99,60 @@ struct Overlay: View {
         .preferredColorScheme(.dark)
     }
 
-    private var captionLines: some View {
-        let captions = scribe.captions
-        let words = captions.fixed + captions.draft
-        return Canvas { context, area in
-            let line = ceil(size * 1.32)
-            let capacity = max(1, Int(area.height / line))
-            var rows: [[(GraphicsContext.ResolvedText, CGFloat)]] = [[]]
-            var x = 0.0
-            for (index, word) in words.enumerated() {
-                if word.isEmpty { x = area.width; continue }
-                let ink = index < captions.fixed.count ? Color.white : .white.opacity(0.62)
-                let text = context.resolve(Text(word).font(.system(size: size, weight: .medium)).foregroundColor(ink))
-                let width = text.measure(in: CGSize(width: .infinity, height: line)).width
-                if x > 0 && x + width > area.width { rows.append([]); x = 0 }
-                rows[rows.count - 1].append((text, x))
-                x += width + size * 0.26
+    private struct Row {
+        let speaker: Speaker?
+        var fixed = "", draft = ""
+    }
+
+    private func lines(width: CGFloat, count: Int) -> [Row] {
+        let captions = scribe.captions, font = NSFont.systemFont(ofSize: size, weight: .medium)
+        var rows: [Row] = []
+        for (n, part) in (captions.recent + [captions.current]).enumerated() {
+            let words = part.words + (n == captions.recent.count ? captions.draft : [])
+            var x = 0.0, speaker: Speaker?
+            for (i, word) in words.enumerated() {
+                let next = i < part.speakers.count ? part.speakers[i] : nil
+                let changed = next != nil && next !== speaker
+                if changed { speaker = next }
+                let w = (word as NSString).size(withAttributes: [.font: font]).width
+                if i == 0 || changed || x + w > width { rows.append(Row(speaker: speaker)); x = 0 }
+                let token = (x == 0 ? "" : " ") + word
+                if i < part.words.count { rows[rows.count - 1].fixed += token }
+                else { rows[rows.count - 1].draft += token }
+                x += w + size * 0.27
             }
-            for (i, row) in rows.suffix(capacity).enumerated() {
-                for (text, left) in row {
-                    context.draw(text, at: CGPoint(x: left, y: line * (Double(i) + 0.5)), anchor: .leading)
+        }
+        return Array(rows.suffix(count))
+    }
+
+    private var captionLines: some View {
+        let captions = scribe.captions, height = ceil(size * 1.32)
+        return GeometryReader { area in
+            let gutter = min(size * 2.4, area.size.width * 0.24)
+            let rows = lines(width: area.size.width - gutter, count: max(1, Int(area.size.height / height)))
+            VStack(alignment: .leading, spacing: 0) {
+                ForEach(rows.indices, id: \.self) { i in
+                    let row = rows[i]
+                    HStack(spacing: 0) {
+                        Group {
+                            if let speaker = row.speaker, i == 0 || rows[i-1].speaker !== speaker {
+                                Button { editing = speaker } label: {
+                                    Text(speaker.label).font(.system(size: size * 0.65, weight: .bold))
+                                        .minimumScaleFactor(0.65).padding(.trailing, 6)
+                                        .frame(width: gutter, height: height, alignment: .leading).contentShape(Rectangle())
+                                }.buttonStyle(.plain).foregroundStyle(speaker.color).help("Rename \(speaker.label)")
+                                    .contextMenu { Button("Forget voice", role: .destructive) { scribe.profiles.forget(speaker) } }
+                            } else { Color.clear }
+                        }.frame(width: gutter, alignment: .leading)
+                        (Text(row.fixed) + Text(row.draft).foregroundColor(.white.opacity(0.62)))
+                            .font(.system(size: size, weight: .medium)).foregroundStyle(.white).minimumScaleFactor(0.8)
+                    }.frame(height: height).lineLimit(1)
                 }
             }
         }
+        .popover(item: $editing) { SpeakerEditor(speaker: $0, profiles: scribe.profiles) }
         .overlay(alignment: .leading) {
-            if words.isEmpty {
+            if captions.isEmpty {
                 Text(scribe.live ? "Listening for speech…" : scribe.status)
                     .font(.system(size: size, weight: .medium)).foregroundStyle(.white.opacity(0.66))
             }
