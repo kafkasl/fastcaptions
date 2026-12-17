@@ -2,7 +2,7 @@
 
 Live English captions for Mac calls and videos. Only the dim words can change.
 
-![Fast Captions showing a conversation as the window widens](demo.gif)
+![Fast Captions shows Maya and Leo in different colors as the caption window widens](demo.gif)
 
 By default, Fast Captions sends system and microphone audio to ElevenLabs at [US$0.22/hour](https://elevenlabs.io/pricing/api). ElevenLabs [logs sessions by default](https://elevenlabs.io/docs/api-reference/speech-to-text/v-1-speech-to-text-realtime). Muting a call doesn’t mute Fast Captions. Ask before transcribing a call.
 
