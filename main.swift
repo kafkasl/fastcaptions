@@ -6,7 +6,7 @@ extension Speaker {
 
 struct SpeakerEditor: View {
     let speaker: Speaker
-    let profiles: Profiles
+    let scribe: Scribe
     @Environment(\.dismiss) private var dismiss
     @FocusState private var focused: Bool
     @State private var name = ""
@@ -16,10 +16,10 @@ struct SpeakerEditor: View {
         VStack(alignment: .leading, spacing: 8) {
             if !quote.isEmpty { Text(quote).lineLimit(3).fixedSize(horizontal: false, vertical: true).foregroundStyle(.secondary) }
             TextField("Name or initials", text: $name).focused($focused).onSubmit {
-                profiles.rename(speaker, name.trimmingCharacters(in: .whitespacesAndNewlines))
+                scribe.rename(speaker, name.trimmingCharacters(in: .whitespacesAndNewlines))
                 dismiss()
             }
-            if let error = profiles.error ?? speaker.problem { Text(error).foregroundStyle(.orange) }
+            if let error = scribe.profiles.error ?? speaker.problem { Text(error).foregroundStyle(.orange) }
             else if !speaker.identified { Text("Waiting for enough speech to remember this voice.").font(.caption) }
         }.frame(width: 240).padding(12).onAppear {
             name = speaker.alias
@@ -150,7 +150,7 @@ struct Overlay: View {
                 }
             }
         }
-        .popover(item: $editing) { SpeakerEditor(speaker: $0, profiles: scribe.profiles) }
+        .popover(item: $editing) { SpeakerEditor(speaker: $0, scribe: scribe) }
         .overlay(alignment: .leading) {
             if captions.isEmpty {
                 Text(scribe.live ? "Listening for speech…" : scribe.status)

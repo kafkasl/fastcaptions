@@ -57,10 +57,21 @@ actor VoiceModel {
         catch { self.error = "Cannot read voice profiles: \(error.localizedDescription)" }
     }
 
+    private func references(_ number: Int) -> [Int] {
+        guard let name = saved[number]?.name, !name.isEmpty else { return [number] }
+        return saved.compactMap { $0.value.name == name ? $0.key : nil }
+    }
+
+    private func identity(_ number: Int) -> Int { references(number).min() ?? number }
+
     private func change(_ number: Int, to profile: Profile?) {
         guard error == nil else { return }
         var next = saved
         next[number] = profile
+        for id in references(number) where id != number {
+            if let profile { next[id]?.name = profile.name }
+            else { next[id] = nil }
+        }
         do { try write(next); saved = next }
         catch { self.error = "Could not save voice profiles: \(error.localizedDescription)" }
     }
@@ -79,25 +90,42 @@ actor VoiceModel {
         }
     }
 
-    func identify(_ speaker: Speaker, sample: [Float]) {
-        guard !speaker.forgotten else { return }
-        let scores = saved.filter { $0.value.voice.count == sample.count }
+    private func match(_ sample: [Float], for speaker: Speaker) -> Int? {
+        let scores = saved.filter { $0.key != speaker.number && $0.value.voice.count == sample.count }
             .map { ($0.key, vDSP.dot($0.value.voice, sample)) }.sorted { $0.1 > $1.1 }
-        if let best = scores.first, best.1 >= 0.65, best.1 - (scores.dropFirst().first?.1 ?? 0) >= 0.1 {
-            speaker.number = best.0
-            if speaker.alias.isEmpty { speaker.alias = saved[best.0]!.name }
+        guard let (id, score) = scores.first, score >= 0.65, let profile = saved[id] else { return nil }
+        if speaker.identified && profile.name.isEmpty { return nil }
+        if speaker.manuallyNamed && !profile.name.isEmpty && profile.name != speaker.alias { return nil }
+        let sameSpeaker = Set(references(id))
+        let rival = scores.first { !sameSpeaker.contains($0.0) }
+        return score - (rival?.1 ?? 0) >= 0.1 ? id : nil
+    }
+
+    func identify(_ speaker: Speaker, sample: [Float]) {
+        guard speaker.needsMatch else { return }
+        if let id = match(sample, for: speaker), let profile = saved[id] {
+            // A better sample can supersede the unnamed slot we just created, never a saved name.
+            if speaker.provisional, saved[speaker.number]?.name == "" { change(speaker.number, to: nil) }
+            speaker.number = id
+            speaker.provisional = false
+            if !speaker.manuallyNamed { speaker.alias = profile.name }
+            else if profile.name != speaker.alias { rename(speaker, speaker.alias) }
+        } else if !speaker.identified {
+            speaker.provisional = speaker.alias.isEmpty
+            change(speaker.number, to: Profile(name: speaker.alias, voice: sample))
         }
+        speaker.number = identity(speaker.number)
         speaker.identified = true
-        if saved[speaker.number]?.name != speaker.alias {
-            change(speaker.number, to: Profile(name: speaker.alias, voice: saved[speaker.number]?.voice ?? sample))
-        }
     }
 
     func rename(_ speaker: Speaker, _ name: String) {
         speaker.alias = name
+        speaker.manuallyNamed = true
+        speaker.provisional = false
         guard var profile = saved[speaker.number] else { return }
         profile.name = name
         change(speaker.number, to: profile)
+        speaker.number = identity(speaker.number)
     }
 
     func forget(_ speaker: Speaker) {
@@ -114,6 +142,9 @@ actor VoiceModel {
     var quote = ""
     var label: String { alias.isEmpty ? String(number) : alias }
     var identified = false
+    var manuallyNamed = false
+    var provisional = false
+    var needsMatch: Bool { !forgotten && (!identified || (alias.isEmpty && !manuallyNamed)) }
     var forgotten = false
     var problem: String?
     var collecting = Data()

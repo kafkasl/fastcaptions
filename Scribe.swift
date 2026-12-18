@@ -133,8 +133,13 @@ import Combine
     func handle(_ event: Event) {
         if let from = event.from_speaker_id, let to = event.to_speaker_id, let old = speakers.removeValue(forKey: from) {
             guard let target = speakers[to] else { speakers[to] = old; return }
-            if old.identified && !target.identified { target.number = old.number; target.identified = true }
-            if target.alias.isEmpty { profiles.rename(target, old.alias) }
+            if old.identified && !target.identified {
+                target.number = old.number
+                target.identified = true
+                target.provisional = old.provisional
+                if !target.alias.isEmpty { profiles.rename(target, target.alias) }
+            }
+            if target.alias.isEmpty && !old.alias.isEmpty { profiles.rename(target, old.alias) }
             if old.forgotten { target.forgotten = true }
             for i in captions.recent.indices {
                 captions.recent[i].speakers = captions.recent[i].speakers.map { $0 === old ? target : $0 }
@@ -176,14 +181,24 @@ import Combine
     }
 
     private func collect(_ speaker: Speaker, _ start: Double, _ end: Double) {
-        guard !speaker.analyzing, !speaker.identified, !speaker.forgotten,
+        guard !speaker.analyzing, speaker.needsMatch,
               0 <= start, start < end, end <= Double(sent)/32000 + 0.2 else { return }
         let base = pcm.endIndex - sent
         let lo = max(pcm.startIndex, base + Int(start * 16000) * 2)
         let hi = min(pcm.endIndex, base + Int(end * 16000) * 2, lo + 192000)
-        guard hi - lo > 16000 else { return }
+        guard hi - lo >= 6400 else { return }
         speaker.collecting.append(pcm[lo..<hi])
-        guard speaker.collecting.count >= 96000 else { return }
+        analyze(speaker)
+    }
+
+    func rename(_ speaker: Speaker, _ name: String) {
+        profiles.rename(speaker, name)
+        analyze(speaker)
+    }
+
+    private func analyze(_ speaker: Speaker) {
+        guard speaker.needsMatch, !speaker.analyzing,
+              speaker.collecting.count >= (speaker.alias.isEmpty ? 96000 : 48000) else { return }
         let audio = speaker.collecting
         speaker.collecting = Data()
         speaker.analyzing = true
@@ -191,7 +206,7 @@ import Combine
             defer { speaker.analyzing = false }
             do {
                 let sample = try await model.profile(audio)
-                guard !speaker.identified, speakers.values.contains(where: { $0 === speaker }) else { return }
+                guard speaker.needsMatch, speakers.values.contains(where: { $0 === speaker }) else { return }
                 speaker.problem = nil
                 profiles.identify(speaker, sample: sample)
             } catch { speaker.problem = error.localizedDescription }
