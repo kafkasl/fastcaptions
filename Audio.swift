@@ -7,12 +7,17 @@ enum AudioSource: String, CaseIterable {
 
 final class AudioCapture: NSObject, AVCaptureAudioDataOutputSampleBufferDelegate, SCStreamOutput, SCStreamDelegate {
     private var stream: SCStream?
-    var onAudio: (Data) -> Void = { _ in }
+    var onAudio: (Data, [[Float]]) -> Void = { _, _ in }
     var onError: (String) -> Void = { _ in }
-    private var samples = [Float]()
+    private var samples = [[Float]]()
     private var firstFrame: Int64 = 0
 
+    static func pcm(_ samples: [Float]) -> Data {
+        samples.map { Int16(max(-1, min(1, $0)) * 32767) }.withUnsafeBytes { Data($0) }
+    }
+
     @MainActor func start(_ source: AudioSource) async throws {
+        samples = source == .both ? [[], []] : [[]]
         if source != .microphone { try await startSystem() }
         try Task.checkCancellation()
         if source != .system { try startMic() }
@@ -64,7 +69,7 @@ final class AudioCapture: NSObject, AVCaptureAudioDataOutputSampleBufferDelegate
 
     func captureOutput(_ output: AVCaptureOutput, didOutput sample: CMSampleBuffer, from connection: AVCaptureConnection) {
         guard let clock = mic?.synchronizationClock else { return }
-        receive(sample, clock: clock)
+        receive(sample, channel: 1, clock: clock)
     }
 
     func stop() {
@@ -83,34 +88,37 @@ final class AudioCapture: NSObject, AVCaptureAudioDataOutputSampleBufferDelegate
         receive(sample)
     }
 
-    private func receive(_ sample: CMSampleBuffer, clock: CMClock = .hostTimeClock) {
+    private func receive(_ sample: CMSampleBuffer, channel: Int = 0, clock: CMClock = .hostTimeClock) {
         guard sample.isValid, sample.numSamples > 0 else { return }
         guard let format = sample.formatDescription?.audioStreamBasicDescription,
               format.mSampleRate == 16000, format.mChannelsPerFrame == 1,
               format.mBitsPerChannel == 32, format.mFormatFlags & kAudioFormatFlagIsFloat != 0
         else { return onError("Unexpected audio format") }
-        let mixing = mic != nil && stream != nil
+        let mixing = samples.count == 2
         do {
             try sample.withAudioBufferList { buffers, _ in
                 let input = UnsafeBufferPointer<Float>(buffers[0])
-                guard mixing else { samples.append(contentsOf: input); return }
+                guard mixing else { samples[0].append(contentsOf: input); return }
                 let time = clock.convertTime(sample.presentationTimeStamp, to: CMClock.hostTimeClock)
                 guard time.isNumeric else { return }
                 let frame = time.convertScale(16000, method: .default).value
                 if firstFrame == 0 || frame > firstFrame + 16000 {
                     firstFrame = frame
-                    samples.removeAll(keepingCapacity: true)
+                    samples = [[], []]
                 }
                 let offset = Int(frame - firstFrame)
-                let extra = offset + input.count - samples.count
-                if extra > 0 { samples.append(contentsOf: repeatElement(0, count: extra)) }
-                for i in input.indices where offset + i >= 0 { samples[offset + i] += input[i] }
+                let extra = offset + input.count - samples[0].count
+                if extra > 0 {
+                    for i in samples.indices { samples[i].append(contentsOf: repeatElement(0, count: extra)) }
+                }
+                for i in input.indices where offset + i >= 0 { samples[channel][offset + i] += input[i] }
             }
             // Hold one 100 ms block for the other input. Either source can advance the clock.
-            while samples.count >= (mixing ? 3200 : 1600) {
-                let chunk = samples.prefix(1600).map { Int16(max(-1, min(1, $0)) * 32767) }
-                chunk.withUnsafeBytes { onAudio(Data($0)) }
-                samples.removeFirst(1600)
+            while samples[0].count >= (mixing ? 3200 : 1600) {
+                let tracks = samples.map { Array($0.prefix(1600)) }
+                let mix = mixing ? zip(tracks[0], tracks[1]).map(+) : tracks[0]
+                onAudio(Self.pcm(mix), tracks)
+                for i in samples.indices { samples[i].removeFirst(1600) }
                 firstFrame += 1600
             }
         } catch { onError(error.localizedDescription) }

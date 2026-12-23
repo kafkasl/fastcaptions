@@ -43,7 +43,20 @@ actor VoiceModel {
 
 @Observable final class Profiles {
     private let file: URL
-    private struct Profile: Codable { var name: String; let voice: [Float] }
+    var examples: URL { file.deletingLastPathComponent().appending(path: "corrections") }
+    private struct Profile: Codable {
+        var name: String
+        let voice: [Float]
+        var others: [[Float]]?
+        static let minimum: Float = 0.5
+
+        var threshold: Float {
+            guard let others, others.count == 2, others.allSatisfy({ $0.count == voice.count }) else { return 0.65 }
+            let a = others[0], b = others[1]
+            let weakest = min(vDSP.dot(voice, a), vDSP.dot(voice, b), vDSP.dot(a, b))
+            return max(Self.minimum, weakest - 0.1)
+        }
+    }
     private var saved: [Int: Profile] = [:]
     var nextNumber: Int { (saved.keys.max() ?? 0) + 1 }
     var error: String?
@@ -90,46 +103,76 @@ actor VoiceModel {
         }
     }
 
-    private func match(_ sample: [Float], for speaker: Speaker) -> Int? {
-        let scores = saved.filter { $0.key != speaker.number && $0.value.voice.count == sample.count }
-            .map { ($0.key, vDSP.dot($0.value.voice, sample)) }.sorted { $0.1 > $1.1 }
-        guard let (id, score) = scores.first, score >= 0.65, let profile = saved[id] else { return nil }
-        if speaker.identified && profile.name.isEmpty { return nil }
-        if speaker.manuallyNamed && !profile.name.isEmpty && profile.name != speaker.alias { return nil }
-        let sameSpeaker = Set(references(id))
-        let rival = scores.first { !sameSpeaker.contains($0.0) }
-        return score - (rival?.1 ?? 0) >= 0.1 ? id : nil
-    }
-
-    func identify(_ speaker: Speaker, sample: [Float]) {
+    func identify(_ speaker: Speaker, sample: [Float], reserved: [String]) {
         guard speaker.needsMatch else { return }
-        if let id = match(sample, for: speaker), let profile = saved[id] {
-            // A better sample can supersede the unnamed slot we just created, never a saved name.
-            if speaker.provisional, saved[speaker.number]?.name == "" { change(speaker.number, to: nil) }
-            speaker.number = id
-            speaker.provisional = false
-            if !speaker.manuallyNamed { speaker.alias = profile.name }
-            else if profile.name != speaker.alias { rename(speaker, speaker.alias) }
-        } else if !speaker.identified {
-            speaker.provisional = speaker.alias.isEmpty
-            change(speaker.number, to: Profile(name: speaker.alias, voice: sample))
+        speaker.attempts += 1
+        let scores = saved.mapValues { profile -> Float in
+            let voices = [profile.voice] + (profile.others ?? [])
+            let values = voices.filter { $0.count == sample.count }.map { vDSP.dot($0, sample) }.sorted(by: >)
+            // A trained profile needs two agreeing examples; a legacy profile has only one.
+            return values.count >= 2 ? values[1] : values.first ?? 0
         }
-        speaker.number = identity(speaker.number)
-        speaker.identified = true
+        if SpeakerEdit.saveCorrections { speaker.match = VoiceMatch(embedding: sample, scores: scores) }
+        let ranked = scores.sorted { $0.value > $1.value }
+        if !speaker.identified {
+            if speaker.alias.isEmpty, let old = ranked.first(where: { saved[$0.key]?.name == "" }), old.value >= 0.65 {
+                speaker.number = old.key
+            } else {
+                speaker.provisional = speaker.alias.isEmpty
+                change(speaker.number, to: Profile(name: speaker.alias, voice: sample))
+            }
+            speaker.identified = true
+        }
+
+        if let training = speaker.training {
+            let close = training.filter { vDSP.dot(sample, $0) >= Profile.minimum }
+            for i in close.indices {
+                let a = close[i]
+                if let b = close.dropFirst(i + 1).first(where: { vDSP.dot(a, $0) >= Profile.minimum }) {
+                    change(speaker.number, to: Profile(name: speaker.alias, voice: sample, others: [a, b]))
+                    speaker.training = nil
+                    return
+                }
+            }
+            speaker.training?.append(sample)
+            return
+        }
+
+        let named = ranked.filter { saved[$0.key]?.name.isEmpty == false }
+        let last = speaker.candidate
+        speaker.candidate = nil
+        guard let best = named.first(where: { id, score in
+            (speaker.alias.isEmpty || id == speaker.number) && score >= (saved[id]?.threshold ?? 0.65)
+        }), let profile = saved[best.key] else { return }
+        guard !speaker.alias.isEmpty || !reserved.contains(profile.name) else { return }
+        let rival = named.first { saved[$0.key]?.name != profile.name }?.value ?? 0
+        guard best.value - rival >= 0.1 else { return }
+        speaker.candidate = profile.name
+        guard last == profile.name else { return }
+        if speaker.provisional, saved[speaker.number]?.name == "" { change(speaker.number, to: nil) }
+        speaker.number = identity(best.key)
+        speaker.alias = profile.name
+        speaker.provisional = false
+        speaker.confirmed = true
     }
 
-    func rename(_ speaker: Speaker, _ name: String) {
+    func rename(_ speaker: Speaker, _ name: String, wholeGroup: Bool = false) {
         speaker.alias = name
-        speaker.manuallyNamed = true
+        if !wholeGroup {
+            speaker.attempts = 0
+            speaker.training = name.isEmpty ? nil : []
+            speaker.candidate = nil
+            speaker.confirmed = false
+        }
         speaker.provisional = false
-        guard var profile = saved[speaker.number] else { return }
+        guard var profile = saved[speaker.number], wholeGroup || profile.name.isEmpty else { return }
         profile.name = name
         change(speaker.number, to: profile)
-        speaker.number = identity(speaker.number)
     }
 
     func forget(_ speaker: Speaker) {
         speaker.forgotten = true
+        speaker.match = nil
         speaker.alias = ""
         speaker.collecting = Data()
         if saved[speaker.number] != nil { change(speaker.number, to: nil) }
@@ -139,12 +182,15 @@ actor VoiceModel {
 @Observable final class Speaker: Identifiable {
     var number: Int
     var alias = ""
-    var quote = ""
+    var match: VoiceMatch?
     var label: String { alias.isEmpty ? String(number) : alias }
     var identified = false
-    var manuallyNamed = false
     var provisional = false
-    var needsMatch: Bool { !forgotten && (!identified || (alias.isEmpty && !manuallyNamed)) }
+    var attempts = 0
+    var training: [[Float]]?
+    var candidate: String?
+    var confirmed = false
+    var needsMatch: Bool { !forgotten && !confirmed && attempts < 32 }
     var forgotten = false
     var problem: String?
     var collecting = Data()

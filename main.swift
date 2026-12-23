@@ -5,25 +5,29 @@ extension Speaker {
 }
 
 struct SpeakerEditor: View {
-    let speaker: Speaker
+    let edit: SpeakerEdit
+    var speaker: Speaker { edit.turn.speaker }
+    var quote: String { edit.turn.words.map(\.text).joined(separator: " ") }
     let scribe: Scribe
     @Environment(\.dismiss) private var dismiss
     @FocusState private var focused: Bool
     @State private var name = ""
-    @State private var quote = ""
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
-            if !quote.isEmpty { Text(quote).lineLimit(3).fixedSize(horizontal: false, vertical: true).foregroundStyle(.secondary) }
+            if edit.renameIdentity { Text("Rename saved speaker").font(.headline) }
+            else if !quote.isEmpty { Text(quote).lineLimit(3).fixedSize(horizontal: false, vertical: true).foregroundStyle(.secondary) }
             TextField("Name or initials", text: $name).focused($focused).onSubmit {
-                scribe.rename(speaker, name.trimmingCharacters(in: .whitespacesAndNewlines))
+                scribe.apply(edit, name.trimmingCharacters(in: .whitespacesAndNewlines))
                 dismiss()
             }
             if let error = scribe.profiles.error ?? speaker.problem { Text(error).foregroundStyle(.orange) }
             else if !speaker.identified { Text("Waiting for enough speech to remember this voice.").font(.caption) }
+            if !edit.renameIdentity, SpeakerEdit.saveCorrections {
+                Text(edit.audio == nil ? "Saves correction without audio." : "Saves this clip on your Mac.").font(.caption)
+            }
         }.frame(width: 240).padding(12).onAppear {
-            name = speaker.alias
-            quote = speaker.quote
+            name = edit.name
             focused = true
         }
     }
@@ -34,23 +38,37 @@ struct Overlay: View {
     @State private var copied = false
     let panel: NSPanel
     @State private var original: NSRect?
-    @State private var editing: Speaker?
+    @State private var editing: SpeakerEdit?
+
+    private func choices<T: RawRepresentable & Hashable>(_ choice: Binding<T>, _ options: [T]) -> some View where T.RawValue == String {
+        ForEach(options, id: \.self) { option in
+            Button { choice.wrappedValue = option } label: {
+                if option == choice.wrappedValue { Label(option.rawValue, systemImage: "checkmark") }
+                else { Text(option.rawValue) }
+            }
+        }
+    }
+    private func selector<T: RawRepresentable & Hashable>(_ choice: Binding<T>, _ options: [T],
+                                                          icon: String?) -> some View where T.RawValue == String {
+        Menu {
+            choices(choice, options)
+        } label: {
+            if let icon { Image(systemName: icon) }
+            else { Text(choice.wrappedValue.rawValue) }
+        }.menuStyle(.borderlessButton).fixedSize().help(choice.wrappedValue.rawValue)
+    }
+
     var body: some View {
         VStack(spacing: 9) {
             GeometryReader { bar in
-                HStack(spacing: bar.size.width < 300 ? 7 : 15) {
+                HStack(spacing: bar.size.width < 330 ? 6 : 12) {
                     HStack(spacing: 7) {
-                        Circle().fill(scribe.live ? Color.mint : .orange).frame(width: 8, height: 8)
-                        Menu(scribe.source.rawValue) {
-                            ForEach(AudioSource.allCases, id: \.self) { source in
-                                Button { scribe.source = source } label: {
-                                    if source == scribe.source { Label(source.rawValue, systemImage: "checkmark") }
-                                    else { Text(source.rawValue) }
-                                }
-                            }
-                        }.menuStyle(.borderlessButton).fixedSize()
-                        if !scribe.live { Text(scribe.status).lineLimit(1).help(scribe.status) }
-                        else if let error = scribe.profiles.error { Text(error).foregroundStyle(.orange).lineLimit(1).help(error) }
+                        let compact = bar.size.width < 385
+                        selector($scribe.source, AudioSource.allCases, icon: compact ? "speaker.wave.2" : nil)
+                        selector($scribe.engine, Scribe.Engine.allCases, icon: compact ? "waveform" : nil)
+                        if let error = scribe.recordingError ?? scribe.profiles.error ?? scribe.correctionError {
+                            Text(error).foregroundStyle(.orange).lineLimit(1).help(error)
+                        } else if !scribe.live { Text(scribe.status).lineLimit(1).help(scribe.status) }
                     }
                     Spacer(minLength: 0)
                     Button { size = max(16, size - 2) } label: { Image(systemName: "textformat.size.smaller") }
@@ -67,9 +85,21 @@ struct Overlay: View {
                     } label: { Image(systemName: copied ? "checkmark" : "doc.on.doc") }
                     .help("Copy session transcript")
                     .disabled(scribe.captions.isEmpty)
-                    Button { scribe.running ? scribe.stop() : scribe.start() } label: {
-                        Image(systemName: scribe.running ? "pause.fill" : "play.fill")
-                    }.help(scribe.running ? "Pause audio" : "Resume audio")
+                    Menu {
+                        Section("Default Input") { choices($scribe.defaultInput, AudioSource.allCases) }
+                    } label: { Image(systemName: "gearshape") }
+                    .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
+                    .accessibilityLabel("Settings").help("Settings")
+                    let recording = scribe.recording != nil
+                    let action = recording ? "Stop recording" : "Start recording"
+                    Button(action: scribe.toggleRecording) {
+                        Image(systemName: recording ? "stop.circle.fill" : "record.circle")
+                            .font(.system(size: 16))
+                            .foregroundStyle(recording ? Color.red : Color.white.opacity(0.78))
+                            .frame(width: 20, height: 20).contentShape(Rectangle())
+                    }
+                    .accessibilityLabel(action).help(action)
+                    .disabled(!scribe.live)
                     Button { NSApp.terminate(nil) } label: { Image(systemName: "xmark") }.help("Stop subtitles")
                 }
             }
@@ -100,7 +130,7 @@ struct Overlay: View {
     }
 
     private struct Row {
-        let speaker: Speaker?
+        let turn: Turn?
         var fixed = "", draft = ""
     }
 
@@ -109,13 +139,13 @@ struct Overlay: View {
         var rows: [Row] = []
         for (n, part) in (captions.recent + [captions.current]).enumerated() {
             let words = part.words + (n == captions.recent.count ? captions.draft : [])
-            var x = 0.0, speaker: Speaker?
+            var x = 0.0, turn: Turn?
             for (i, word) in words.enumerated() {
-                let next = i < part.speakers.count ? part.speakers[i] : nil
-                let changed = next != nil && next !== speaker
-                if changed { speaker = next }
+                let next = i < part.turns.count ? part.turns[i] : nil
+                let changed = next != nil && next?.speaker !== turn?.speaker
+                if changed { turn = next }
                 let w = (word as NSString).size(withAttributes: [.font: font]).width
-                if i == 0 || changed || x + w > width { rows.append(Row(speaker: speaker)); x = 0 }
+                if i == 0 || changed || x + w > width { rows.append(Row(turn: turn)); x = 0 }
                 let token = (x == 0 ? "" : " ") + word
                 if i < part.words.count { rows[rows.count - 1].fixed += token }
                 else { rows[rows.count - 1].draft += token }
@@ -135,13 +165,20 @@ struct Overlay: View {
                     let row = rows[i]
                     HStack(spacing: 0) {
                         Group {
-                            if let speaker = row.speaker, i == 0 || rows[i-1].speaker !== speaker {
-                                Button { editing = speaker } label: {
-                                    Text(speaker.label).font(.system(size: size * 0.65, weight: .bold))
+                            if let turn = row.turn, i == 0 || rows[i-1].turn?.speaker !== turn.speaker {
+                                let speaker = turn.speaker
+                                Button { editing = scribe.edit(turn) } label: {
+                                    Text(speaker.label).font(.system(size: size * 0.65, weight: speaker.confirmed ? .bold : .regular))
+                                        .opacity(speaker.alias.isEmpty ? 0.65 : 1)
                                         .minimumScaleFactor(0.65).padding(.trailing, 6)
                                         .frame(width: gutter, height: height, alignment: .leading).contentShape(Rectangle())
-                                }.buttonStyle(.plain).foregroundStyle(speaker.color).help("Rename \(speaker.label)")
-                                    .contextMenu { Button("Forget voice", role: .destructive) { scribe.profiles.forget(speaker) } }
+                                }.buttonStyle(.plain).foregroundStyle(speaker.color).help("Correct speaker: \(speaker.label)")
+                                    .contextMenu {
+                                        if speaker.identified && !speaker.alias.isEmpty {
+                                            Button("Rename saved speaker…") { editing = scribe.edit(turn, renameIdentity: true) }
+                                        }
+                                        Button("Forget voice", role: .destructive) { scribe.profiles.forget(speaker) }
+                                    }
                             } else { Color.clear }
                         }.frame(width: gutter, alignment: .leading)
                         (Text(row.fixed) + Text(row.draft).foregroundColor(.white.opacity(0.62)))
@@ -150,7 +187,7 @@ struct Overlay: View {
                 }
             }
         }
-        .popover(item: $editing) { SpeakerEditor(speaker: $0, scribe: scribe) }
+        .popover(item: $editing) { SpeakerEditor(edit: $0, scribe: scribe) }
         .overlay(alignment: .leading) {
             if captions.isEmpty {
                 Text(scribe.live ? "Listening for speech…" : scribe.status)
@@ -164,6 +201,13 @@ MainActor.assumeIsolated {
     let app = NSApplication.shared
     app.setActivationPolicy(.accessory)
     let scribe = Scribe()
+    signal(SIGTERM, SIG_IGN)
+    let quit = DispatchSource.makeSignalSource(signal: SIGTERM, queue: .main)
+    quit.setEventHandler { app.terminate(nil) }
+    quit.resume()
+    _ = NotificationCenter.default.addObserver(forName: NSApplication.willTerminateNotification, object: app, queue: .main) { _ in
+        MainActor.assumeIsolated { scribe.stop() }
+    }
     let visible = NSScreen.main!.visibleFrame
     let panel = NSPanel(contentRect: NSRect(x: visible.midX - 380, y: visible.minY + 65, width: 760, height: 161),
                         styleMask: [.nonactivatingPanel, .resizable, .borderless], backing: .buffered, defer: false)
@@ -178,5 +222,5 @@ MainActor.assumeIsolated {
     panel.setFrameAutosaveName("LiveSubtitles")
     panel.orderFrontRegardless()
     scribe.start()
-    app.run()
+    withExtendedLifetime(quit) { app.run() }
 }

@@ -2,9 +2,10 @@ app := $(HOME)/.cache/macmage/LiveSubtitles
 
 models := $(dir $(app))campplus-v2
 url := https://huggingface.co/FluidInference/campplus-coreml/resolve/f316edbc70d9023a94aaf8965538aba4330dc28e
-$(app): Audio.swift Captions.swift Scribe.swift Speakers.swift main.swift | $(models)/ready
-	mkdir -p "$(@D)"
-	swiftc -O $^ -o "$@"
+build := $(dir $(app))fastcaptions-build
+$(app): $(wildcard *.swift) Makefile | $(models)/ready
+	xcrun --toolchain default swift build -c release --scratch-path "$(build)" --product LiveSubtitles
+	cp "$(build)/release/LiveSubtitles" "$@.new" && mv "$@.new" "$@"
 
 $(models)/ready: SHELL := /bin/bash
 $(models)/ready:
@@ -16,4 +17,4 @@ $(models)/ready:
 	touch "$@"
 .PHONY: toggle
 toggle:
-	@pkill -x -u "$$UID" LiveSubtitles || { test $$? = 1 && $(MAKE) -s "$(app)" && exec "$(app)"; }
+	@pkill -x -u "$$UID" LiveSubtitles || { test $$? = 1 && exec "$(app)"; }
